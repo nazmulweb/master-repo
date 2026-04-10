@@ -1,0 +1,510 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==================== PLATFORM LEVEL ====================
+
+model SuperAdmin {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  password      String
+  name          String
+  twoFactorSecret String?
+  twoFactorEnabled Boolean @default(false)
+  isActive      Boolean  @default(true)
+  lastLoginAt   DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  auditLogs     AuditLog[]
+
+  @@map("super_admins")
+}
+
+model Plan {
+  id              String   @id @default(uuid())
+  name            String   @unique
+  slug            String   @unique
+  description     String?
+  priceMonthlyUsd Decimal  @db.Decimal(10, 2)
+  priceYearlyUsd  Decimal  @db.Decimal(10, 2)
+  priceMonthlyBdt Decimal  @db.Decimal(10, 2)
+  priceYearlyBdt  Decimal  @db.Decimal(10, 2)
+  maxUsers        Int
+  maxTasksPerMonth Int
+  maxStorageMb    Int
+  features        Json     // { analytics: true, electron: true, activityMonitor: true, subdomain: true, customDomain: false }
+  trialDays       Int      @default(14)
+  isActive        Boolean  @default(true)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organizations   Organization[]
+
+  @@map("plans")
+}
+
+model Coupon {
+  id            String    @id @default(uuid())
+  code          String    @unique
+  discountType  String    // 'percentage' | 'fixed'
+  discountValue Decimal   @db.Decimal(10, 2)
+  currency      String?   // null for percentage, 'USD'/'BDT' for fixed
+  maxUses       Int?
+  currentUses   Int       @default(0)
+  validFrom     DateTime  @default(now())
+  expiresAt     DateTime?
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+
+  subscriptions Subscription[]
+
+  @@map("coupons")
+}
+
+model Announcement {
+  id        String    @id @default(uuid())
+  title     String
+  body      String
+  type      String    // 'info' | 'warning' | 'critical'
+  startsAt  DateTime  @default(now())
+  endsAt    DateTime?
+  isActive  Boolean   @default(true)
+  createdBy String
+  createdAt DateTime  @default(now())
+
+  @@map("announcements")
+}
+
+model PlatformSetting {
+  key       String   @id
+  value     String
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+
+  @@map("platform_settings")
+}
+
+// ==================== TENANT LEVEL ====================
+
+model Organization {
+  id              String   @id @default(uuid())
+  name            String
+  slug            String   @unique
+  logo            String?
+  email           String
+  phone           String?
+  timezone        String   @default("UTC")
+  status          String   @default("active") // active | suspended | cancelled
+  planId          String
+  onboardingCompleted Boolean @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  plan            Plan     @relation(fields: [planId], references: [id])
+  users           User[]
+  tasks           Task[]
+  invitations     Invitation[]
+  subscriptions   Subscription[]
+  usageRecords    UsageRecord[]
+  blockedWebsites BlockedWebsite[]
+  auditLogs       AuditLog[]
+  notifications   Notification[]
+
+  @@index([status])
+  @@index([planId])
+  @@map("organizations")
+}
+
+model User {
+  id              String    @id @default(uuid())
+  email           String    @unique
+  password        String
+  name            String
+  avatar          String?
+  role            String    // 'agency_admin' | 'designer'
+  organizationId  String
+  isActive        Boolean   @default(true)
+  isEmailVerified Boolean   @default(false)
+  emailVerifyToken String?
+  passwordResetToken String?
+  passwordResetExpires DateTime?
+  lastLoginAt     DateTime?
+  failedLoginAttempts Int   @default(0)
+  lockedUntil     DateTime?
+  monitoringConsent Boolean @default(false)
+  monitoringConsentAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  organization    Organization @relation(fields: [organizationId], references: [id])
+  assignedTasks   Task[]       @relation("AssignedTo")
+  createdTasks    Task[]       @relation("CreatedBy")
+  timeLogs        TimeLog[]
+  activityLogs    ActivityLog[]
+  screenshots     Screenshot[]
+  taskComments    TaskComment[]
+  refreshTokens   RefreshToken[]
+  notifications   Notification[] @relation("NotificationRecipient")
+  auditLogs       AuditLog[]
+
+  @@index([organizationId])
+  @@index([role])
+  @@index([email])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  isRevoked Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("refresh_tokens")
+}
+
+model Invitation {
+  id             String    @id @default(uuid())
+  email          String
+  role           String    @default("designer")
+  organizationId String
+  token          String    @unique
+  invitedBy      String
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([token])
+  @@index([organizationId])
+  @@map("invitations")
+}
+
+// ==================== TASK MANAGEMENT ====================
+
+model Task {
+  id             String    @id @default(uuid())
+  title          String
+  description    String?
+  imageUrl       String?
+  imagePublicId  String?   // Cloudinary public ID for deletion
+  status         String    @default("todo") // todo | in_progress | in_review | revision | completed | cancelled
+  priority       String    @default("normal") // low | normal | high | critical
+  dueDate        DateTime?
+  assignedToId   String?
+  createdById    String
+  organizationId String
+  version        Int       @default(1)
+  completedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  assignedTo     User?        @relation("AssignedTo", fields: [assignedToId], references: [id])
+  createdBy      User         @relation("CreatedBy", fields: [createdById], references: [id])
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  timeLogs       TimeLog[]
+  comments       TaskComment[]
+  revisions      TaskRevision[]
+  activityLogs   ActivityLog[]
+
+  @@index([organizationId])
+  @@index([assignedToId])
+  @@index([status])
+  @@index([priority])
+  @@index([createdById])
+  @@index([organizationId, status])
+  @@index([assignedToId, status])
+  @@map("tasks")
+}
+
+model TaskComment {
+  id        String   @id @default(uuid())
+  content   String
+  taskId    String
+  userId    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id])
+
+  @@index([taskId])
+  @@map("task_comments")
+}
+
+model TaskRevision {
+  id          String   @id @default(uuid())
+  taskId      String
+  version     Int
+  imageUrl    String
+  imagePublicId String?
+  note        String?
+  uploadedBy  String
+  createdAt   DateTime @default(now())
+
+  task        Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+  @@map("task_revisions")
+}
+
+// ==================== TIME TRACKING ====================
+
+model TimeLog {
+  id          String    @id @default(uuid())
+  userId      String
+  taskId      String
+  startTime   DateTime  @default(now())
+  endTime     DateTime?
+  durationMin Int?      // Calculated on end: round((endTime - startTime) / 60000)
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user        User      @relation(fields: [userId], references: [id])
+  task        Task      @relation(fields: [taskId], references: [id])
+
+  @@index([userId, isActive])
+  @@index([taskId])
+  @@index([userId, taskId])
+  @@map("time_logs")
+}
+
+// ==================== ACTIVITY MONITORING ====================
+
+model ActivityLog {
+  id           String   @id @default(uuid())
+  userId       String
+  organizationId String
+  taskId       String?
+  appName      String
+  windowTitle  String?
+  durationSec  Int
+  isProductive Boolean  @default(true)
+  recordedAt   DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id])
+  task         Task?        @relation(fields: [taskId], references: [id])
+
+  @@index([userId, recordedAt])
+  @@index([organizationId, recordedAt])
+  @@map("activity_logs")
+}
+
+model Screenshot {
+  id           String   @id @default(uuid())
+  userId       String
+  organizationId String
+  taskId       String?
+  imagePath    String
+  capturedAt   DateTime @default(now())
+
+  user         User     @relation(fields: [userId], references: [id])
+
+  @@index([userId, capturedAt])
+  @@map("screenshots")
+}
+
+model BlockedWebsite {
+  id             String   @id @default(uuid())
+  organizationId String
+  url            String
+  isActive       Boolean  @default(true)
+  createdBy      String
+  createdAt      DateTime @default(now())
+
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  @@unique([organizationId, url])
+  @@map("blocked_websites")
+}
+
+model BlockedAttempt {
+  id           String   @id @default(uuid())
+  userId       String
+  organizationId String
+  urlAttempted String
+  blockedAt    DateTime @default(now())
+
+  @@index([userId, blockedAt])
+  @@index([organizationId, blockedAt])
+  @@map("blocked_attempts")
+}
+
+// ==================== BILLING & PAYMENTS ====================
+
+model Subscription {
+  id                   String    @id @default(uuid())
+  organizationId       String
+  planId               String
+  gateway              String    // 'stripe' | 'bkash'
+  gatewaySubscriptionId String?  // Stripe subscription ID
+  currency             String    // 'USD' | 'BDT'
+  amount               Decimal   @db.Decimal(10, 2)
+  billingCycle         String    // 'monthly' | 'yearly'
+  status               String    @default("trialing") // trialing | active | past_due | cancelled | suspended
+  trialEndsAt          DateTime?
+  currentPeriodStart   DateTime
+  currentPeriodEnd     DateTime
+  cancelledAt          DateTime?
+  couponId             String?
+  autoRenew            Boolean   @default(true)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  organization         Organization @relation(fields: [organizationId], references: [id])
+  coupon               Coupon?      @relation(fields: [couponId], references: [id])
+  payments             Payment[]
+
+  @@index([organizationId])
+  @@index([status])
+  @@index([currentPeriodEnd])
+  @@map("subscriptions")
+}
+
+model Payment {
+  id                   String    @id @default(uuid())
+  subscriptionId       String
+  organizationId       String
+  gateway              String    // 'stripe' | 'bkash'
+  gatewayTransactionId String?
+  amount               Decimal   @db.Decimal(10, 2)
+  currency             String    // 'USD' | 'BDT'
+  status               String    // 'pending' | 'success' | 'failed' | 'refunded'
+  paidAt               DateTime?
+  failureReason        String?
+  metadata             Json?
+  createdAt            DateTime  @default(now())
+
+  subscription         Subscription @relation(fields: [subscriptionId], references: [id])
+  refunds              Refund[]
+
+  @@index([organizationId])
+  @@index([subscriptionId])
+  @@index([gateway, status])
+  @@map("payments")
+}
+
+model Refund {
+  id              String    @id @default(uuid())
+  paymentId       String
+  amount          Decimal   @db.Decimal(10, 2)
+  reason          String?
+  gatewayRefundId String?
+  status          String    // 'pending' | 'processed' | 'failed'
+  processedAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  payment         Payment   @relation(fields: [paymentId], references: [id])
+
+  @@index([paymentId])
+  @@map("refunds")
+}
+
+model PaymentMethod {
+  id                 String   @id @default(uuid())
+  organizationId     String
+  gateway            String   // 'stripe' | 'bkash'
+  gatewayCustomerId  String?  // Stripe customer ID
+  identifier         String   // Last 4 digits or bKash phone number
+  isDefault          Boolean  @default(false)
+  metadata           Json?
+  createdAt          DateTime @default(now())
+
+  @@index([organizationId])
+  @@map("payment_methods")
+}
+
+model RenewalReminder {
+  id             String    @id @default(uuid())
+  organizationId String
+  subscriptionId String
+  remindAt       DateTime
+  sentAt         DateTime?
+  status         String    @default("pending") // pending | sent | skipped
+  createdAt      DateTime  @default(now())
+
+  @@index([status, remindAt])
+  @@map("renewal_reminders")
+}
+
+// ==================== USAGE & LIMITS ====================
+
+model UsageRecord {
+  id             String   @id @default(uuid())
+  organizationId String
+  metric         String   // 'users' | 'tasks_this_month' | 'storage_mb'
+  currentValue   Int      @default(0)
+  limitValue     Int
+  periodStart    DateTime
+  periodEnd      DateTime
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  @@unique([organizationId, metric, periodStart])
+  @@index([organizationId])
+  @@map("usage_records")
+}
+
+// ==================== NOTIFICATIONS ====================
+
+model Notification {
+  id             String    @id @default(uuid())
+  recipientId    String
+  organizationId String?
+  type           String    // 'task_assigned' | 'task_commented' | 'payment_success' | 'payment_failed' | 'subscription_expiring' | 'limit_warning'
+  title          String
+  message        String
+  data           Json?     // { taskId: '...', paymentId: '...' }
+  isRead         Boolean   @default(false)
+  readAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  recipient      User         @relation("NotificationRecipient", fields: [recipientId], references: [id])
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([recipientId, isRead])
+  @@index([organizationId])
+  @@map("notifications")
+}
+
+// ==================== AUDIT ====================
+
+model AuditLog {
+  id             String   @id @default(uuid())
+  actorType      String   // 'super_admin' | 'agency_admin' | 'designer' | 'system'
+  actorId        String?
+  organizationId String?
+  action         String   // 'user.created' | 'task.assigned' | 'subscription.cancelled' | etc.
+  targetType     String?  // 'user' | 'task' | 'organization' | etc.
+  targetId       String?
+  metadata       Json?
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime @default(now())
+
+  superAdmin     SuperAdmin?   @relation(fields: [actorId], references: [id])
+  user           User?         @relation(fields: [actorId], references: [id], map: "audit_logs_user_fkey")
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([actorType, actorId])
+  @@index([organizationId, createdAt])
+  @@index([action])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
